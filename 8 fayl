@@ -1,0 +1,456 @@
+package uz.jarvis
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import java.net.URLEncoder
+import java.util.Calendar
+import java.util.Locale
+
+class JarvisService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
+
+    companion object {
+        @Volatile var running = false
+        const val ACTION_STOP = "uz.jarvis.STOP"
+        private const val CHANNEL = "jarvis"
+        private const val NOTIF_ID = 1
+        private const val WAKE_WINDOW_MS = 8000L
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var speaking = false
+    private var stopped = false
+    private var stopAfterSpeech = false
+    private var awaitingUntil = 0L
+    private var lang = "uz-UZ"
+
+    private val months = arrayOf(
+        "yanvar", "fevral", "mart", "aprel", "may", "iyun",
+        "iyul", "avgust", "sentabr", "oktabr", "noyabr", "dekabr"
+    )
+    private val days = arrayOf(
+        "yakshanba", "dushanba", "seshanba", "chorshanba", "payshanba", "juma", "shanba"
+    )
+    private val jokes = listOf(
+        "Dasturchi doʻkonga borib, bitta non oldi. Xotini: tuxum boʻlsa oltitasini ol, degan edi. U oltita non olib keldi, chunki tuxum bor ekan.",
+        "Telefon zaryad bilan gaplashibdi: sen yoʻq boʻlganingda men hech narsaman. Zaryad aytibdi: shuning uchun doim yaqin tur.",
+        "Jarvis hazil aytmoqchi boʻlgan edi, lekin internet oʻchib qoldi. Hazil keyinroq yetib keladi."
+    )
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Jarvis", NotificationManager.IMPORTANCE_LOW)
+        )
+        tts = TextToSpeech(this, this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            shutdown()
+            return START_NOT_STICKY
+        }
+        val n = buildNotification("\"Jarvis\" deb ayting")
+        if (Build.VERSION.SDK_INT >= 30) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIF_ID, n)
+        }
+        running = true
+        stopped = false
+        main.post { startListening() }
+        return START_STICKY
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, JarvisService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle("Jarvis eshitmoqda")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .setContentIntent(open)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                    "Toʻxtatish", stop
+                ).build()
+            )
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+    }
+
+    override fun onInit(status: Int) {
+        if (status != TextToSpeech.SUCCESS) return
+        val t = tts ?: return
+        for (loc in listOf(Locale("uz", "UZ"), Locale("tr", "TR"), Locale("ru", "RU"))) {
+            if (t.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
+                t.language = loc
+                break
+            }
+        }
+        t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {}
+            override fun onDone(id: String?) = afterSpeech()
+            @Deprecated("Deprecated in Java")
+            override fun onError(id: String?) = afterSpeech()
+        })
+        ttsReady = true
+        speak("Jarvis tayyor")
+    }
+
+    private fun afterSpeech() {
+        main.post {
+            speaking = false
+            if (stopAfterSpeech) {
+                shutdown()
+            } else if (!stopped) {
+                startListening()
+            }
+        }
+    }
+
+    private fun speak(text: String) {
+        if (!ttsReady) return
+        speaking = true
+        recognizer?.cancel()
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
+    }
+
+    private fun startListening() {
+        if (stopped || speaking) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            updateNotification("Telefonda nutq tanish xizmati yoʻq (Google ilovasini oʻrnating)")
+            return
+        }
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this).also {
+                it.setRecognitionListener(this)
+            }
+        }
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        }
+        try {
+            recognizer?.startListening(i)
+        } catch (e: Exception) {
+            restartLater(1000)
+        }
+    }
+
+    private fun restartLater(ms: Long) {
+        main.postDelayed({ startListening() }, ms)
+    }
+
+    override fun onResults(results: Bundle?) {
+        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?.firstOrNull().orEmpty()
+        if (text.isNotBlank()) process(text)
+        if (!speaking) restartLater(150)
+    }
+
+    override fun onError(error: Int) {
+        when (error) {
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                lang = "ru-RU"
+                updateNotification("Oʻzbek tili yoʻq, rus tiliga oʻtildi")
+                restartLater(500)
+            }
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> shutdown()
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                recognizer?.destroy()
+                recognizer = null
+                restartLater(1000)
+            }
+            SpeechRecognizer.ERROR_NO_MATCH,
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> restartLater(150)
+            else -> restartLater(1000)
+        }
+    }
+
+    override fun onReadyForSpeech(params: Bundle?) {}
+    override fun onBeginningOfSpeech() {}
+    override fun onRmsChanged(rmsdB: Float) {}
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEndOfSpeech() {}
+    override fun onPartialResults(partialResults: Bundle?) {}
+    override fun onEvent(eventType: Int, params: Bundle?) {}
+
+    private fun norm(s: String) = s.lowercase()
+        .replace(Regex("[ʻ’'`‘ʼ\\-]"), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    private fun process(raw: String) {
+        val t = norm(raw)
+        val now = System.currentTimeMillis()
+        val wake = Regex("(jarvis|jarviz|jarvs|garvis|жарвис|джарвис|ярвис)").find(t)
+        if (wake != null) {
+            val rest = t.substring(wake.range.last + 1).trim(' ', ',', '.')
+            if (rest.isEmpty()) {
+                awaitingUntil = now + WAKE_WINDOW_MS
+                speak("Eshitaman")
+            } else {
+                handle(rest)
+            }
+            return
+        }
+        if (now < awaitingUntil) {
+            awaitingUntil = 0
+            handle(t)
+        }
+    }
+
+    private fun two(n: Int) = if (n < 10) "0$n" else "$n"
+
+    private fun handle(q: String) {
+        val cal = Calendar.getInstance()
+        var m: MatchResult? = null
+        when {
+            Regex("^(salom|assalomu|hello|привет)").containsMatchIn(q) ->
+                speak("Salom! Men Jarvisman. Nima yordam kerak?")
+
+            Regex("^(uxla|toxta|stop|yetarli)").containsMatchIn(q) -> {
+                stopAfterSpeech = true
+                speak("Xayr. Kerak boʻlsam, ilovadan qayta ishga tushiring.")
+            }
+
+            Regex("(soat nechi|vaqt|время)").containsMatchIn(q) ->
+                speak("Hozir soat ${cal.get(Calendar.HOUR_OF_DAY)} ${two(cal.get(Calendar.MINUTE))}")
+
+            Regex("(sana|bugun|kun nima|число)").containsMatchIn(q) ->
+                speak(
+                    "Bugun ${cal.get(Calendar.DAY_OF_MONTH)} ${months[cal.get(Calendar.MONTH)]}, " +
+                        "${days[cal.get(Calendar.DAY_OF_WEEK) - 1]}"
+                )
+
+            Regex("hazil|latifa|anekdot").containsMatchIn(q) -> speak(jokes.random())
+
+            Regex("^(taymer|timer|таймер)\\s*(\\d+)\\s*(soniya|sekund|daqiqa|minut|soat)?")
+                .find(q).also { m = it } != null -> {
+                val n = m!!.groupValues[2].toLong()
+                val unit = m!!.groupValues[3].ifEmpty { "daqiqa" }
+                val ms = n * when {
+                    unit.startsWith("son") || unit.startsWith("sek") -> 1000L
+                    unit.startsWith("soat") -> 3600000L
+                    else -> 60000L
+                }
+                main.postDelayed({
+                    try {
+                        ToneGenerator(AudioManager.STREAM_ALARM, 100)
+                            .startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 800)
+                    } catch (e: Exception) {
+                    }
+                    speak("Taymer tugadi")
+                }, ms)
+                speak("Taymer $n $unit ga qoʻyildi")
+            }
+
+            Regex("^(hisobla|hisoblab ber|calculate|посчитай)\\s*(.+)")
+                .find(q).also { m = it } != null -> {
+                val ex = m!!.groupValues[2]
+                    .replace(Regex("plyus|plus|qoshiladi|qosh"), "+")
+                    .replace(Regex("minus|ayirilsa|ayir"), "-")
+                    .replace(Regex("kopaytirilsa|kopaytir|marta|\\bx\\b"), "*")
+                    .replace(Regex("bolinsa|bolsa|\\bbol\\b|taqsim"), "/")
+                    .replace(',', '.')
+                val r = calc(ex)
+                if (r == null) {
+                    speak("Misolni tushunmadim. Masalan: hisobla 12 plus 30")
+                } else {
+                    val s = if (r == Math.floor(r)) r.toLong().toString()
+                    else String.format(Locale.US, "%.4f", r).trimEnd('0').trimEnd('.')
+                    speak("Javob: $s")
+                }
+            }
+
+            Regex("^(qongiroq|call|позвони|telefon)\\s*(qil)?\\s*([\\d\\s+]+)")
+                .find(q).also { m = it } != null -> {
+                val num = m!!.groupValues[3].replace(" ", "")
+                speak("$num raqamiga qoʻngʻiroq qilaman")
+                launch(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$num")))
+            }
+
+            Regex("^(och|ochib ber|ochgin|open|открой)\\s+(.+)")
+                .find(q).also { m = it } != null -> openApp(m!!.groupValues[2])
+
+            Regex("^(qidir|izla|google|search|найди)\\s*(.+)")
+                .find(q).also { m = it } != null -> {
+                speak("Qidiryapman")
+                web("https://www.google.com/search?q=" + enc(m!!.groupValues[2]))
+            }
+
+            Regex("^(musiqa|qoshiq|kuy|music|muzika)\\s*(qoy|chal)?\\s*(.*)")
+                .find(q).also { m = it } != null -> {
+                val song = m!!.groupValues[3].ifBlank { "musiqa" }
+                speak("YouTube’da qidiryapman")
+                web("https://m.youtube.com/results?search_query=" + enc(song))
+            }
+
+            Regex("(ob ?havo|погода|weather)").containsMatchIn(q) -> {
+                speak("Ob-havoni ochaman")
+                web("https://www.google.com/search?q=" + enc("ob-havo Toshkent"))
+            }
+
+            Regex("(yangilik|news|новости)").containsMatchIn(q) -> {
+                speak("Yangiliklarni ochaman")
+                web("https://news.google.com/search?q=" + enc("Uzbekiston"))
+            }
+
+            Regex("(dollar|valyuta|kurs)").containsMatchIn(q) -> {
+                speak("Dollar kursini ochaman")
+                web("https://www.google.com/search?q=" + enc("dollar kursi Uzbekiston"))
+            }
+
+            Regex("^(yol|marshrut|route)\\s*(.+)")
+                .find(q).also { m = it } != null -> {
+                speak("Yoʻlni ochaman")
+                val i = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("google.navigation:q=" + Uri.encode(m!!.groupValues[2]))
+                ).setPackage("com.google.android.apps.maps")
+                launch(i)
+            }
+
+            Regex("(yordam|buyruqlar|help)").containsMatchIn(q) ->
+                speak(
+                    "Soat nechi, bugun sana, hisobla, taymer, och youtube, qidir, " +
+                        "musiqa, yol, qongiroq qil, hazil, uxla."
+                )
+
+            else -> speak("Buyruqni tushunmadim")
+        }
+    }
+
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+    private fun web(url: String) = launch(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+
+    private fun launch(i: Intent) {
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(i)
+        } catch (e: Exception) {
+            speak("Ochib boʻlmadi. Sozlamalarda ‘Boshqa ilovalar ustida ochish’ ruxsatini bering.")
+        }
+    }
+
+    private fun openApp(nameRaw: String) {
+        val aliases = mapOf(
+            "kamera" to "camera", "sozlamalar" to "settings", "kalkulyator" to "calculator",
+            "hisoblagich" to "calculator", "galereya" to "gallery", "xarita" to "maps",
+            "xaritalar" to "maps", "pochta" to "mail", "kontaktlar" to "contacts"
+        )
+        val name = nameRaw.trim()
+        val want = aliases[name] ?: name
+        val pm = packageManager
+        val apps = pm.queryIntentActivities(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+        )
+        val hit = apps.firstOrNull { norm(it.loadLabel(pm).toString()).contains(want) }
+        val intent = hit?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
+        when {
+            intent != null -> {
+                speak("$name ochilmoqda")
+                launch(intent)
+            }
+            name.contains('.') -> {
+                speak("$name ochilmoqda")
+                web("https://" + name.replace(" ", ""))
+            }
+            else -> {
+                speak("$name ilovasi topilmadi, Google’da qidiraman")
+                web("https://www.google.com/search?q=" + enc(name))
+            }
+        }
+    }
+
+    private fun calc(expr: String): Double? {
+        val tk = Regex("\\d+(?:\\.\\d+)?|[+\\-*/]").findAll(expr).map { it.value }.toMutableList()
+        if (tk.isEmpty() || tk.size % 2 == 0) return null
+        var i = 1
+        while (i < tk.size) {
+            val op = tk[i]
+            if (op == "*" || op == "/") {
+                val a = tk[i - 1].toDoubleOrNull() ?: return null
+                val b = tk[i + 1].toDoubleOrNull() ?: return null
+                if (op == "/" && b == 0.0) return null
+                tk[i - 1] = (if (op == "*") a * b else a / b).toString()
+                tk.removeAt(i)
+                tk.removeAt(i)
+            } else {
+                i += 2
+            }
+        }
+        var r = tk[0].toDoubleOrNull() ?: return null
+        i = 1
+        while (i < tk.size) {
+            val b = tk[i + 1].toDoubleOrNull() ?: return null
+            r = if (tk[i] == "+") r + b else r - b
+            i += 2
+        }
+        return r
+    }
+
+    private fun shutdown() {
+        stopped = true
+        running = false
+        main.removeCallbacksAndMessages(null)
+        recognizer?.destroy()
+        recognizer = null
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        running = false
+        stopped = true
+        main.removeCallbacksAndMessages(null)
+        recognizer?.destroy()
+        recognizer = null
+        tts?.shutdown()
+        tts = null
+        super.onDestroy()
+    }
+}
